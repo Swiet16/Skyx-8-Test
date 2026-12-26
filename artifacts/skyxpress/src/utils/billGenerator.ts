@@ -1,6 +1,9 @@
 // @ts-nocheck
 import jsPDF from 'jspdf';
 import JsBarcode from 'jsbarcode';
+// Logo bundled with the app — same-origin, always available, immune to
+// third-party storage outages. Used as the PRIMARY logo source by addLogo().
+import localLogoUrl from '@/assets/skyxpress_logo.png';
 
 interface ParcelData {
   tracking_id: string;
@@ -225,86 +228,119 @@ const handlePDFOutput = (pdf: jsPDF, filename: string, mode: OutputMode = 'downl
   }
 };
 
+// ────────────────────────────────────────────────────────────────────────────
+// Logo loading — bundled local asset FIRST, legacy Supabase URL as fallback.
+//
+// WHY THIS EXISTS: the logo used to be fetched from a Supabase Storage bucket
+// (slelguoygbfzlpylpxfs…/document-uploads/skyxpress-logo-….jpg). That project
+// exceeded its free-tier quotas (storage size / egress / db size) and Supabase
+// started answering every request for the object with HTTP 402
+// "Service for this project is restricted…" instead of the image. fetch() then
+// threw, the old catch block swallowed the error, and every bill printed with
+// an empty gap where the logo belongs (all three bills, since they all call
+// addLogo()). Shipping the logo inside the app bundle removes the dependency
+// on that third-party service entirely; the old URL is kept only as a
+// secondary source in case it is ever restored.
+// ────────────────────────────────────────────────────────────────────────────
+const LOGO_SOURCES: string[] = [
+  localLogoUrl, // bundled with the app — always available, same-origin
+  'https://slelguoygbfzlpylpxfs.supabase.co/storage/v1/object/public/document-uploads/skyxpress-logo-1760347926331.jpg', // legacy remote copy
+];
+
+// Module-level cache: one document calls addLogo() 2–3 times (Account Copy,
+// Forward Copy, AWB sender copy + page-2 labels) and "Download All 3 Bills"
+// triggers three documents — load the logo bytes once, reuse everywhere.
+let logoCache: { dataUrl: string; naturalW: number; naturalH: number } | null | undefined;
+
+const loadLogo = async (): Promise<{ dataUrl: string; naturalW: number; naturalH: number } | null> => {
+  if (logoCache !== undefined) return logoCache;
+
+  for (const src of LOGO_SOURCES) {
+    try {
+      const response = await fetch(src);
+      if (!response.ok) continue; // 402 / 404 / … → try the next source
+      const blob = await response.blob();
+      if (!blob.size) continue;
+
+      const dataUrl: string = await new Promise<string>((resolve, reject) => {
+        const reader = new FileReader();
+        reader.onload = () => resolve(reader.result as string);
+        reader.onerror = () => reject(reader.error);
+        reader.readAsDataURL(blob);
+      });
+
+      // Read the image's natural dimensions. jsPDF's addImage stretches to
+      // whatever width/height you pass, so without this step a wide-short
+      // bounding box crops the right side of the logo (the red swoosh).
+      const dims = await new Promise<{ w: number; h: number }>((resolve) => {
+        const probe = new Image();
+        probe.onload = () => resolve({ w: probe.naturalWidth || 400, h: probe.naturalHeight || 100 });
+        probe.onerror = () => resolve({ w: 400, h: 100 }); // draw stretched rather than not at all
+        probe.src = dataUrl;
+      });
+
+      logoCache = { dataUrl, naturalW: dims.w, naturalH: dims.h };
+      return logoCache;
+    } catch {
+      // this source failed — fall through and try the next one
+    }
+  }
+
+  console.error('Error loading logo: no logo source was reachable');
+  logoCache = null;
+  return null;
+};
+
 // Load and add logo to PDF — preserves the image's natural aspect ratio so the
 // red swoosh / arrow on the right side of the SkyXpress logo is never chopped.
 // The logo is fitted inside the requested bounding box (width × height),
-// centred horizontally and pinned to the top so it always sits cleanly in the
+// pinned to the left edge and the top so it always sits cleanly in the
 // header row regardless of the box dimensions callers pass in.
 const addLogo = async (pdf: jsPDF, x: number, y: number, width: number, height: number): Promise<{ drawW: number; drawH: number }> => {
-  const logoUrl = 'https://slelguoygbfzlpylpxfs.supabase.co/storage/v1/object/public/document-uploads/skyxpress-logo-1760347926331.jpg';
+  const logo = await loadLogo();
+
+  // Last-resort fallback: if no image could be loaded at all, still brand the
+  // header with the company name so the bill NEVER prints with an empty gap
+  // where the logo belongs (the silent failure that caused this bug).
+  if (!logo) {
+    pdf.setFont('helvetica', 'bold');
+    pdf.setFontSize(Math.max(10, Math.min(24, height * 0.8)));
+    pdf.setTextColor(255, 100, 0);
+    pdf.text('SKYXPRESS', x + 1, y + height / 2 + 1);
+    pdf.setTextColor(0, 0, 0);
+    return { drawW: width, drawH: height };
+  }
+
+  const naturalRatio = logo.naturalW / logo.naturalH;
+  const boxRatio = width / height;
+
+  let drawW: number, drawH: number;
+  if (naturalRatio > boxRatio) {
+    // Image is wider than the box → fit to width, scale height
+    drawW = width;
+    drawH = width / naturalRatio;
+  } else {
+    // Image is taller than the box → fit to height, scale width
+    drawH = height;
+    drawW = height * naturalRatio;
+  }
+  // Pin to the LEFT edge and TOP of the bounding box (not centered) so the
+  // logo sits flush in the top-left corner of the header regardless of the
+  // box's aspect ratio or size — centering it here was what made the logo
+  // drift toward the middle once the bounding box was made bigger.
+  const drawX = x;
+  const drawY = y;
 
   try {
-    const response = await fetch(logoUrl);
-    if (!response.ok) {
-      throw new Error(`Failed to fetch logo: ${response.status}`);
-    }
-    const blob = await response.blob();
-
-    return new Promise<{ drawW: number; drawH: number }>((resolve, reject) => {
-      // First, load the image into an <img> element to read its natural
-      // dimensions. jsPDF's addImage stretches to whatever width/height you
-      // pass, so without this step a wide-short bounding box (40×13mm) crops
-      // the right side of the logo (the red swoosh).
-      const objectUrl = URL.createObjectURL(blob);
-      const probe = new Image();
-      probe.onload = () => {
-        URL.revokeObjectURL(objectUrl);
-        const naturalW = probe.naturalWidth  || 400;
-        const naturalH = probe.naturalHeight || 100;
-        const naturalRatio = naturalW / naturalH;
-        const boxRatio = width / height;
-
-        let drawW: number, drawH: number;
-        if (naturalRatio > boxRatio) {
-          // Image is wider than the box → fit to width, scale height
-          drawW = width;
-          drawH = width / naturalRatio;
-        } else {
-          // Image is taller than the box → fit to height, scale width
-          drawH = height;
-          drawW = height * naturalRatio;
-        }
-        // Pin to the LEFT edge and TOP of the bounding box (not centered) so the
-        // logo sits flush in the top-left corner of the header regardless of the
-        // box's aspect ratio or size — centering it here was what made the logo
-        // drift toward the middle once the bounding box was made bigger.
-        const drawX = x;
-        const drawY = y;
-
-        const reader = new FileReader();
-        reader.onloadend = () => {
-          try {
-            const base64 = reader.result as string;
-            pdf.addImage(base64, 'JPEG', drawX, drawY, drawW, drawH);
-            resolve({ drawW, drawH });
-          } catch (err) {
-            console.error('Error adding logo to PDF:', err);
-            resolve({ drawW, drawH });
-          }
-        };
-        reader.onerror = () => { resolve({ drawW, drawH }); };
-        reader.readAsDataURL(blob);
-      };
-      probe.onerror = () => {
-        URL.revokeObjectURL(objectUrl);
-        // Fallback: if the probe fails for any reason, draw stretched as before.
-        const reader = new FileReader();
-        reader.onloadend = () => {
-          try {
-            const base64 = reader.result as string;
-            pdf.addImage(base64, 'JPEG', x, y, width, height);
-          } catch (err) { /* ignore */ }
-          resolve({ drawW: width, drawH: height });
-        };
-        reader.onerror = () => { resolve({ drawW: width, drawH: height }); };
-        reader.readAsDataURL(blob);
-      };
-      probe.src = objectUrl;
-    });
-  } catch (error) {
-    console.error('Error loading logo:', error);
-    return Promise.resolve({ drawW: width, drawH: height });
+    // Detect the format from the data-URL mime type: the bundled asset is a
+    // PNG while the legacy Supabase object was a JPEG. Hardcoding 'JPEG'
+    // would make jsPDF reject the PNG bytes (and vice versa).
+    const fmt = logo.dataUrl.startsWith('data:image/png') ? 'PNG' : 'JPEG';
+    pdf.addImage(logo.dataUrl, fmt, drawX, drawY, drawW, drawH);
+  } catch (err) {
+    console.error('Error adding logo to PDF:', err);
   }
+  return { drawW, drawH };
 };
 
 // Generate barcode using JsBarcode (Code128)
